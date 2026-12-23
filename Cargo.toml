@@ -1,0 +1,17 @@
+[package]
+name = "n2830-voxel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+glow = "0.14"
+glam = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
