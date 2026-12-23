@@ -455,7 +455,13 @@ impl ApplicationHandler for Engine {
                 .map(|layer| layer.as_slice())
                 .collect();
             texture
-                .upload_rgba8(16, 16, layers.len() as i32, &layers)
+                .upload_rgba8(
+                    16,
+                    16,
+                    layers.len() as i32,
+                    &layers,
+                    &texture_set.names,
+                )
                 .ok();
         }
         if let Err(error) = gl_error(&gl, "texture upload") {

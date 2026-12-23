@@ -358,6 +358,7 @@ impl Texture2DArray {
                 glow::TEXTURE_WRAP_T,
                 glow::REPEAT as i32,
             );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.tex_storage_3d(glow::TEXTURE_2D_ARRAY, 1, glow::RGBA8, width, height, depth);
             gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
             Ok(Self {
@@ -381,13 +382,31 @@ impl Texture2DArray {
         height: i32,
         depth: i32,
         layers: &[&[u8]],
+        names: &[String],
     ) -> Result<(), String> {
         unsafe {
             self.gl
                 .bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.texture));
+            if layers.len() != names.len() {
+                return Err(format!(
+                    "texture upload: {} layers but {} names",
+                    layers.len(),
+                    names.len()
+                ));
+            }
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             self.gl
                 .tex_storage_3d(glow::TEXTURE_2D_ARRAY, 1, glow::RGBA8, width, height, depth);
             for (index, pixels) in layers.iter().enumerate() {
+                let expected_bytes = (width * height * 4) as usize;
+                if pixels.len() != expected_bytes {
+                    let name = names.get(index).map(String::as_str).unwrap_or("<unknown>");
+                    self.gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
+                    return Err(format!(
+                        "texture upload: layer '{name}' has {} bytes instead of {expected_bytes}",
+                        pixels.len()
+                    ));
+                }
                 self.gl.tex_sub_image_3d(
                     glow::TEXTURE_2D_ARRAY,
                     0,
@@ -401,6 +420,20 @@ impl Texture2DArray {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(pixels),
                 );
+                let error = self.gl.get_error();
+                if error != glow::NO_ERROR {
+                    let name = names
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or("<unknown>");
+                    eprintln!(
+                        "texture upload: layer '{name}' OpenGL error 0x{error:x}"
+                    );
+                    self.gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
+                    return Err(format!(
+                        "texture upload: layer '{name}' OpenGL error 0x{error:x}"
+                    ));
+                }
             }
             self.gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
         }

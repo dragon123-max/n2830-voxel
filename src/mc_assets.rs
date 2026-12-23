@@ -105,10 +105,20 @@ fn fallback_rgba(name: &str) -> Vec<u8> {
 }
 
 fn resize_rgba(bytes: &[u8], name: &str) -> Result<Vec<u8>, String> {
-    let image = image::load_from_memory(bytes)
+    let rgba = image::load_from_memory(bytes)
         .map_err(|e| e.to_string())?
         .to_rgba8();
-    let mut resized = image::imageops::resize(&image, 16, 16, image::imageops::FilterType::Nearest);
+    let (width, height) = rgba.dimensions();
+    let mut resized = if width >= 16
+        && height >= 16
+        && (width > 16 || height > 16)
+    {
+        image::imageops::crop_imm(&rgba, 0, 0, 16, 16).to_image()
+    } else if width == 16 && height == 16 {
+        rgba
+    } else {
+        image::imageops::resize(&rgba, 16, 16, image::imageops::FilterType::Nearest)
+    };
     if name == "grass_block_top" || name == "oak_leaves" {
         for pixel in resized.pixels_mut() {
             let lum =
@@ -121,7 +131,15 @@ fn resize_rgba(bytes: &[u8], name: &str) -> Result<Vec<u8>, String> {
             *pixel = image::Rgba([r, g, b, pixel[3]]);
         }
     }
-    Ok(resized.into_raw())
+    let pixels = resized.into_raw();
+    if pixels.len() != 16 * 16 * 4 {
+        return Err(format!(
+            "normalized texture buffer has {} bytes instead of {}",
+            pixels.len(),
+            16 * 16 * 4
+        ));
+    }
+    Ok(pixels)
 }
 
 pub fn load(mut log: impl FnMut(&str)) -> Result<TextureSet, String> {
