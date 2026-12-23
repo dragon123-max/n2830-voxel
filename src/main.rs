@@ -2,10 +2,11 @@ mod chunk;
 mod gl_backend;
 mod mc_assets;
 
-use crate::chunk::{Chunk, ChunkMesh};
+use crate::chunk::{ChunkMesh, ChunkPool};
 use gl_backend::{MegaDraw, PackedMegaBuffer, ShaderProgram, Texture2DArray, UniformBuffer};
 use glam::{Mat4, Vec3};
 use glow::HasContext;
+use glow::{NativeBuffer, NativeVertexArray};
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, Version,
@@ -18,11 +19,10 @@ use raw_window_handle::HasWindowHandle;
 use std::ffi::CString;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::thread;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -117,7 +117,11 @@ struct Engine {
     shader: Option<ShaderProgram>,
     packed: Option<PackedMegaBuffer>,
     texture: Option<Texture2DArray>,
-    mesh_rx: Option<mpsc::Receiver<ChunkMesh>>,
+    mesh_rx: Option<mpsc::Receiver<Vec<(i32, i32, ChunkMesh)>>>,
+    chunk_pool: ChunkPool,
+    mesh_draws: Vec<MegaDraw>,
+    crosshair: Option<(NativeVertexArray, NativeBuffer)>,
+    crosshair_shader: Option<ShaderProgram>,
     camera_ubo: Option<UniformBuffer>,
     camera_pos: Vec3,
     yaw: f32,
@@ -130,6 +134,7 @@ struct Engine {
     fps_start: Instant,
     fps_frames: u32,
     first_frame_rendered: bool,
+    selected_block: u16,
 }
 
 impl Engine {
@@ -143,10 +148,14 @@ impl Engine {
             packed: None,
             texture: None,
             mesh_rx: None,
+            chunk_pool: ChunkPool::new(),
+            mesh_draws: Vec::new(),
+            crosshair: None,
+            crosshair_shader: None,
             camera_ubo: None,
-            camera_pos: Vec3::new(0.0, 20.0, 40.0),
-            yaw: 0.0,
-            pitch: 0.0,
+            camera_pos: Vec3::new(0.0, 58.0, -38.0),
+            yaw: std::f32::consts::FRAC_PI_2,
+            pitch: -0.32,
             keys: [false; 4],
             space: false,
             shift: false,
@@ -155,6 +164,7 @@ impl Engine {
             fps_start: Instant::now(),
             fps_frames: 0,
             first_frame_rendered: false,
+            selected_block: 1,
         }
     }
 
@@ -164,6 +174,71 @@ impl Engine {
             self.pitch.sin(),
             self.yaw.sin() * self.pitch.cos(),
         )
+    }
+
+    fn rebuild_world_mesh(&mut self) {
+        let Some(gl) = &self.gl else {
+            return;
+        };
+        let mut meshes = Vec::new();
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                let chunk = self.chunk_pool.get(cx, cz);
+                meshes.push((cx, cz, ChunkMesh::from_chunk_at(chunk, cx, cz)));
+            }
+        }
+        let (vertices, indices, draws) = combine_world_meshes(&meshes);
+        if let Ok(packed) = PackedMegaBuffer::new(gl, &vertices, &indices) {
+            self.packed = Some(packed);
+            self.mesh_draws = draws;
+        }
+    }
+
+    fn block_at_world(&mut self, x: i32, y: i32, z: i32) -> u16 {
+        if y < 0 || y >= crate::chunk::CY as i32 {
+            return 0;
+        }
+        let cx = x.div_euclid(crate::chunk::CX as i32);
+        let cz = z.div_euclid(crate::chunk::CZ as i32);
+        if !(-2..=2).contains(&cx) || !(-2..=2).contains(&cz) {
+            return 0;
+        }
+        let lx = x.rem_euclid(crate::chunk::CX as i32);
+        let lz = z.rem_euclid(crate::chunk::CZ as i32);
+        self.chunk_pool.get(cx, cz).at(lx, y, lz)
+    }
+
+    fn set_block_world(&mut self, x: i32, y: i32, z: i32, block: u16) -> bool {
+        if y < 0 || y >= crate::chunk::CY as i32 {
+            return false;
+        }
+        let cx = x.div_euclid(crate::chunk::CX as i32);
+        let cz = z.div_euclid(crate::chunk::CZ as i32);
+        if !(-2..=2).contains(&cx) || !(-2..=2).contains(&cz) {
+            return false;
+        }
+        let lx = x.rem_euclid(crate::chunk::CX as i32);
+        let lz = z.rem_euclid(crate::chunk::CZ as i32);
+        self.chunk_pool.get_mut(cx, cz).set(lx, y, lz, block);
+        true
+    }
+
+    fn raycast(&mut self) -> Option<(i32, i32, i32, i32, i32, i32)> {
+        let forward = self.forward();
+        let mut previous = (
+            self.camera_pos.x.floor() as i32,
+            self.camera_pos.y.floor() as i32,
+            self.camera_pos.z.floor() as i32,
+        );
+        for i in 1..=160 {
+            let p = self.camera_pos + forward * (i as f32 * 0.05);
+            let block = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+            if self.block_at_world(block.0, block.1, block.2) != 0 {
+                return Some((previous.0, previous.1, previous.2, block.0, block.1, block.2));
+            }
+            previous = block;
+        }
+        None
     }
 
     fn update_camera(&mut self, dt: f32) {
@@ -217,7 +292,7 @@ impl Engine {
         }
         unsafe {
             gl.viewport(0, 0, size.width as i32, size.height as i32);
-            gl.clear_color(0.08, 0.10, 0.14, 1.0);
+            gl.clear_color(0.53, 0.81, 0.98, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
         let forward = self.forward();
@@ -225,15 +300,18 @@ impl Engine {
         let aspect = size.width as f32 / size.height as f32;
         let projection = Mat4::perspective_rh_gl(60.0_f32.to_radians(), aspect, 0.1, 100.0);
         if self.packed.is_none() {
-            if let Some(mesh) = self.mesh_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                match PackedMegaBuffer::new(gl, &mesh.vertices, &mesh.indices) {
+            if let Some(meshes) = self.mesh_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                let (vertices, indices, draws) = combine_world_meshes(&meshes);
+                match PackedMegaBuffer::new(gl, &vertices, &indices) {
                     Ok(packed) => {
                         startup_log(&format!(
-                            "5. MegaBuffer allocated: {} vertex bytes, {} index bytes",
-                            mesh.vertices.len() * std::mem::size_of::<u32>(),
-                            mesh.indices.len() * std::mem::size_of::<u32>()
+                            "5. MegaBuffer allocated: {} chunks, {} vertex bytes, {} index bytes",
+                            draws.len(),
+                            vertices.len() * std::mem::size_of::<u32>(),
+                            indices.len() * std::mem::size_of::<u32>()
                         ));
                         self.packed = Some(packed);
+                        self.mesh_draws = draws;
                     }
                     Err(error) => report_fatal(&format!("MegaBuffer allocation failed: {error}")),
                 }
@@ -253,16 +331,23 @@ impl Engine {
                 texture.bind(0);
             }
             let drew_frame = if let Some(packed) = &self.packed {
-                let chunks = [MegaDraw {
-                    count: packed.index_count(),
-                    byte_offset: 0,
-                    base_vertex: 0,
-                }];
-                packed.draw(&chunks);
+                packed.draw(&self.mesh_draws);
                 true
             } else {
                 false
             };
+            unsafe {
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
+                if let (Some(shader), Some((vao, _))) = (&self.crosshair_shader, &self.crosshair) {
+                    shader.use_program();
+                    gl.bind_vertex_array(Some(*vao));
+                    gl.draw_arrays(glow::LINES, 0, 4);
+                    gl.bind_vertex_array(None);
+                }
+                gl.enable(glow::DEPTH_TEST);
+                gl.enable(glow::CULL_FACE);
+            }
             if drew_frame
                 && surface.swap_buffers(context).is_ok()
                 && !self.first_frame_rendered
@@ -285,7 +370,7 @@ impl Engine {
                 .as_ref()
                 .map(|p| p.index_count() / 3)
                 .unwrap_or(0);
-            window.set_title(&format!("N2830 Voxel | {renderer} | GL {version} | FPS: {fps:.1} | chunks: {} | triangles: {triangles}", usize::from(self.packed.is_some())));
+            window.set_title(&format!("N2830 Voxel | {} | {renderer} | GL {version} | FPS: {fps:.1} | chunks: {} | triangles: {triangles}", block_name(self.selected_block), self.mesh_draws.len()));
             self.fps_frames = 0;
             self.fps_start = Instant::now();
         }
@@ -419,6 +504,31 @@ impl ApplicationHandler for Engine {
                 return;
             }
         };
+        let crosshair_vertex_source = CROSSHAIR_SHADER.replace("#version 400 core", "#version 330 core");
+        let crosshair_fragment_source = CROSSHAIR_FRAGMENT.replace("#version 400 core", "#version 330 core");
+        let is_gl3 = unsafe { gl.get_parameter_string(glow::VERSION) }.starts_with("3.");
+        let crosshair_shader = ShaderProgram::from_sources(
+            &gl,
+            if is_gl3 { &crosshair_vertex_source } else { CROSSHAIR_SHADER },
+            if is_gl3 { &crosshair_fragment_source } else { CROSSHAIR_FRAGMENT },
+        ).ok();
+        let crosshair = if crosshair_shader.is_some() {
+            unsafe {
+                let vao = gl.create_vertex_array().ok();
+                let vbo = gl.create_buffer().ok();
+                if let (Some(vao), Some(vbo)) = (vao, vbo) {
+                    gl.bind_vertex_array(Some(vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                    let points: [f32; 8] = [-0.025, 0.0, 0.025, 0.0, 0.0, -0.025, 0.0, 0.025];
+                    let bytes = std::slice::from_raw_parts(points.as_ptr().cast::<u8>(), points.len()*4);
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
+                    gl.enable_vertex_attrib_array(0);
+                    gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+                    gl.bind_vertex_array(None);
+                    Some((vao,vbo))
+                } else { None }
+            }
+        } else { None };
         if let Err(error) = gl_error(&gl, "shader compilation/link") {
             report_fatal(&error);
             event_loop.exit();
@@ -458,19 +568,29 @@ impl ApplicationHandler for Engine {
             event_loop.exit();
             return;
         }
-        startup_log("5. MegaBuffer is allocated when the first mesh arrives (initial cap: 32 MiB)");
+        startup_log("5. Building 5x5 chunk world");
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let chunk = Chunk::generate(0, 0);
-            let mesh = ChunkMesh::from_chunk(&chunk);
-            let _ = tx.send(mesh);
-        });
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                self.chunk_pool.get_mut(cx, cz);
+            }
+        }
+        let mut meshes = Vec::new();
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                let chunk = self.chunk_pool.get(cx, cz);
+                meshes.push((cx, cz, ChunkMesh::from_chunk_at(chunk, cx, cz)));
+            }
+        }
+        let _ = tx.send(meshes);
 
         self.window = Some(window);
         self.gl = Some(gl);
         self.surface = Some(surface);
         self.context = Some(context);
         self.shader = Some(shader);
+        self.crosshair = crosshair;
+        self.crosshair_shader = crosshair_shader;
         self.texture = texture;
         self.mesh_rx = Some(rx);
         self.camera_ubo = camera_ubo;
@@ -499,10 +619,42 @@ impl ApplicationHandler for Engine {
                 button: MouseButton::Left,
                 ..
             } => {
-                if let Some(window) = &self.window {
-                    let _ = window.set_cursor_grab(CursorGrabMode::Locked);
-                    window.set_cursor_visible(false);
-                    self.mouse_captured = true;
+                if !self.mouse_captured {
+                    if let Some(window) = &self.window {
+                        let _ = window.set_cursor_grab(CursorGrabMode::Locked);
+                        window.set_cursor_visible(false);
+                        self.mouse_captured = true;
+                    }
+                } else if let Some(hit) = self.raycast() {
+                    self.set_block_world(hit.3, hit.4, hit.5, 0);
+                    self.rebuild_world_mesh();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.mouse_captured {
+                    if let Some(hit) = self.raycast() {
+                        self.set_block_world(hit.0, hit.1, hit.2, self.selected_block);
+                        self.rebuild_world_mesh();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                if amount != 0.0 {
+                    let index = (amount > 0.0) as i32 - (amount < 0.0) as i32;
+                    let selected = [1u16, 2, 4, 7, 9, 12, 13, 14, 16];
+                    let pos = selected
+                        .iter()
+                        .position(|&b| b == self.selected_block)
+                        .unwrap_or(0) as i32;
+                    self.selected_block = selected[((pos + index).rem_euclid(selected.len() as i32)) as usize];
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -522,6 +674,15 @@ impl ApplicationHandler for Engine {
                         KeyCode::KeyD => self.keys[3] = pressed,
                         KeyCode::Space => self.space = pressed,
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => self.shift = pressed,
+                        KeyCode::Digit1 => self.selected_block = 1,
+                        KeyCode::Digit2 => self.selected_block = 2,
+                        KeyCode::Digit3 => self.selected_block = 4,
+                        KeyCode::Digit4 => self.selected_block = 7,
+                        KeyCode::Digit5 => self.selected_block = 9,
+                        KeyCode::Digit6 => self.selected_block = 12,
+                        KeyCode::Digit7 => self.selected_block = 13,
+                        KeyCode::Digit8 => self.selected_block = 15,
+                        KeyCode::Digit9 => self.selected_block = 16,
                         _ => {}
                     }
                 }
@@ -540,7 +701,7 @@ impl ApplicationHandler for Engine {
             return;
         }
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            self.yaw -= (dx as f32) * 0.002;
+            self.yaw += (dx as f32) * 0.002;
             self.pitch = (self.pitch - (dy as f32) * 0.002).clamp(-1.54, 1.54);
         }
     }
@@ -549,6 +710,46 @@ impl ApplicationHandler for Engine {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+}
+
+fn combine_world_meshes(meshes: &[(i32, i32, ChunkMesh)]) -> (Vec<u32>, Vec<u32>, Vec<MegaDraw>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut draws = Vec::new();
+    let mut vertex_base = 0i32;
+    let mut index_offset = 0i32;
+    for (_, _, mesh) in meshes {
+        let count = mesh.indices.len() as i32;
+        if count == 0 {
+            continue;
+        }
+        draws.push(MegaDraw {
+            count,
+            byte_offset: index_offset * 4,
+            base_vertex: vertex_base,
+        });
+        vertices.extend_from_slice(&mesh.vertices);
+        indices.extend_from_slice(&mesh.indices);
+        vertex_base += (mesh.vertices.len() / 2) as i32;
+        index_offset += count;
+    }
+    (vertices, indices, draws)
+}
+
+fn block_name(block: u16) -> &'static str {
+    match block {
+        1 => "Grass",
+        2 => "Dirt",
+        4 => "Stone",
+        7 => "Oak Log",
+        9 => "Oak Leaves",
+        12 => "Coal Ore",
+        13 => "Iron Ore",
+        14 => "Gold Ore",
+        15 => "Diamond Ore",
+        16 => "Redstone Ore",
+        _ => "Block",
     }
 }
 
@@ -585,14 +786,14 @@ out vec2 v_uv;
 flat out uint v_face;
 flat out uint v_texture;
 void main() {
-    uint x = a_data0 & 31u;
-    uint y = (a_data0 >> 5u) & 127u;
-    uint z = (a_data0 >> 12u) & 31u;
+    uint x_encoded = a_data0 & 127u;
+    uint y = (a_data0 >> 7u) & 127u;
+    uint z_encoded = (a_data0 >> 14u) & 127u;
     uint face = a_data1 & 7u;
     uint w = (a_data1 >> 3u) & 31u;
     uint h = (a_data1 >> 8u) & 255u;
     uint corner = uint(gl_VertexID % 4);
-    vec3 p = vec3(float(x), float(y), float(z));
+    vec3 p = vec3(float(x_encoded) - 32.0, float(y), float(z_encoded) - 32.0);
     if (face == 0u || face == 1u) {
         p += (corner == 1u || corner == 2u) ? vec3(0.0,0.0,float(w)) : vec3(0.0);
         p += (corner == 2u || corner == 3u) ? vec3(0.0,float(h),0.0) : vec3(0.0);
@@ -604,7 +805,9 @@ void main() {
         p += (corner == 2u || corner == 3u) ? vec3(0.0,float(h),0.0) : vec3(0.0);
     }
     v_normal = face == 0u ? vec3(1,0,0) : face == 1u ? vec3(-1,0,0) : face == 2u ? vec3(0,1,0) : face == 3u ? vec3(0,-1,0) : face == 4u ? vec3(0,0,1) : vec3(0,0,-1);
-    v_uv = vec2(corner == 1u || corner == 2u ? 1.0 : 0.0, corner >= 2u ? 1.0 : 0.0);
+    float u = (corner == 1u || corner == 2u) ? float(w) : 0.0;
+    float v = (corner >= 2u) ? float(h) : 0.0;
+    v_uv = vec2(u, v);
     v_face = face;
     v_texture = (a_data1 >> 16u) & 255u;
     gl_Position = u_mvp * vec4(p, 1.0);
@@ -619,9 +822,23 @@ uniform sampler2DArray u_textures;
 out vec4 frag_color;
 void main() {
     vec3 light = normalize(vec3(0.4, 0.8, 0.6));
-    float diffuse = 0.35 + 0.65 * max(dot(normalize(v_normal), light), 0.0);
+    float diffuse = 0.75 + 0.25 * max(dot(normalize(v_normal), light), 0.0);
     vec4 tex = texture(u_textures, vec3(v_uv, float(v_texture)));
     frag_color = vec4(tex.rgb * diffuse, tex.a);
+}
+"#;
+
+const CROSSHAIR_SHADER: &str = r#"#version 400 core
+layout(location = 0) in vec2 a_pos;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+
+const CROSSHAIR_FRAGMENT: &str = r#"#version 400 core
+out vec4 frag_color;
+void main() {
+    frag_color = vec4(1.0, 1.0, 1.0, 0.95);
 }
 "#;
 

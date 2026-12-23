@@ -23,6 +23,18 @@ impl Chunk {
         self.blocks[Self::index(x as usize, y as usize, z as usize)]
     }
 
+    pub fn set(&mut self, x: i32, y: i32, z: i32, block: u16) {
+        if x >= 0
+            && z >= 0
+            && y >= 0
+            && x < CX as i32
+            && y < CY as i32
+            && z < CZ as i32
+        {
+            self.blocks[Self::index(x as usize, y as usize, z as usize)] = block;
+        }
+    }
+
     pub fn generate(cx: i32, cz: i32) -> Self {
         let mut blocks = [0u16; BLOCK_COUNT];
         for z in 0..CZ {
@@ -38,7 +50,22 @@ impl Chunk {
                     let block = if y == 0 {
                         3
                     } else if y < ground - 4 {
-                        4
+                            let ore_roll = ((wx * 73856093 ^ wz * 19349663 ^ y as i32 * 83492791)
+                                & 0x7fffffff)
+                                % 100;
+                            if y > 5 && y < 12 && ore_roll < 3 {
+                                15
+                            } else if y > 8 && y < ground - 8 && ore_roll < 5 {
+                                16
+                            } else if y > 12 && y < ground - 7 && ore_roll < 7 {
+                                14
+                            } else if y > 18 && y < ground - 6 && ore_roll < 9 {
+                                13
+                            } else if y > 22 && y < ground - 5 && ore_roll < 13 {
+                                12
+                            } else {
+                                4
+                            }
                     } else if y < ground {
                         2
                     } else if y == ground {
@@ -123,6 +150,12 @@ impl ChunkPool {
             .entry((cx, cz))
             .or_insert_with(|| self.free.pop().unwrap_or_else(|| Chunk::generate(cx, cz)))
     }
+
+    pub fn get_mut(&mut self, cx: i32, cz: i32) -> &mut Chunk {
+        self.in_use
+            .entry((cx, cz))
+            .or_insert_with(|| self.free.pop().unwrap_or_else(|| Chunk::generate(cx, cz)))
+    }
 }
 
 pub struct ChunkMesh {
@@ -152,17 +185,30 @@ impl ChunkMesh {
     }
 
     pub fn from_chunk(chunk: &Chunk) -> Self {
+        Self::from_chunk_at(chunk, 0, 0)
+    }
+
+    pub fn from_chunk_at(chunk: &Chunk, chunk_x: i32, chunk_z: i32) -> Self {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
-        let tex_for = |b: u16| match b {
-            1 => 0,
+        let tex_for = |b: u16, face: usize| match b {
+            1 => match face {
+                2 => 0,
+                3 => 2,
+                _ => 1,
+            },
             2 => 2,
             3 => 1,
             4 => 3,
-            7 => 6,
+            7 => if face == 2 { 7 } else { 6 },
             9 => 8,
             10 => 9,
             11 => 11,
+            12 => 12,
+            13 => 13,
+            14 => 14,
+            15 => 15,
+            16 => 16,
             _ => 4,
         };
 
@@ -183,7 +229,11 @@ impl ChunkMesh {
                     }
                 }
                 greedy_2d(&keys, 16, 128, &mut |ox, oy, w, h, key| {
-                    let origin = (x, oy, ox);
+                    let origin = (
+                        x as i32 + chunk_x * CX as i32,
+                        oy as i32,
+                        ox as i32 + chunk_z * CZ as i32,
+                    );
                     add_packed_quad(
                         &mut vertices,
                         &mut indices,
@@ -191,7 +241,7 @@ impl ChunkMesh {
                         face as u32,
                         w as u32,
                         h as u32,
-                        tex_for(key),
+                        tex_for(key, face),
                         0,
                     );
                 });
@@ -217,11 +267,11 @@ impl ChunkMesh {
                     add_packed_quad(
                         &mut vertices,
                         &mut indices,
-                        (ox, y, oz),
+                        (ox as i32 + chunk_x * CX as i32, y as i32, oz as i32 + chunk_z * CZ as i32),
                         face as u32,
                         w as u32,
                         h as u32,
-                        tex_for(key),
+                        tex_for(key, face),
                         0,
                     );
                 });
@@ -247,11 +297,11 @@ impl ChunkMesh {
                     add_packed_quad(
                         &mut vertices,
                         &mut indices,
-                        (ox, oy, z),
+                        (ox as i32 + chunk_x * CX as i32, oy as i32, z as i32 + chunk_z * CZ as i32),
                         face as u32,
                         w as u32,
                         h as u32,
-                        tex_for(key),
+                        tex_for(key, face),
                         0,
                     );
                 });
@@ -264,7 +314,7 @@ impl ChunkMesh {
 fn add_packed_quad(
     vertices: &mut Vec<u32>,
     indices: &mut Vec<u32>,
-    origin: (usize, usize, usize),
+    origin: (i32, i32, i32),
     face: u32,
     w: u32,
     h: u32,
@@ -272,13 +322,20 @@ fn add_packed_quad(
     ao: u32,
 ) {
     let base = (vertices.len() / 2) as u32;
-    let d0 = (origin.0 as u32) | ((origin.1 as u32) << 5) | ((origin.2 as u32) << 12);
+    // Seven bits per horizontal axis; a fixed +32 offset keeps negative chunks unsigned.
+    let d0 = (((origin.0 + 32) as u32) & 127)
+        | ((origin.1 as u32 & 127) << 7)
+        | (((origin.2 + 32) as u32 & 127) << 14);
     let d1 = face | (w << 3) | (h << 8) | (tex << 16) | (ao << 24);
     for _ in 0..4 {
         vertices.push(d0);
         vertices.push(d1);
     }
-    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    if matches!(face, 0 | 2 | 5) {
+        indices.extend_from_slice(&[base, base + 3, base + 2, base, base + 2, base + 1]);
+    } else {
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
 }
 
 fn greedy_2d<F: FnMut(usize, usize, usize, usize, u16)>(

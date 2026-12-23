@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub const TEXTURES: [&str; 12] = [
+pub const TEXTURES: [&str; 17] = [
     "grass_block_top",
     "grass_block_side",
     "dirt",
@@ -15,6 +15,11 @@ pub const TEXTURES: [&str; 12] = [
     "sand",
     "glass",
     "water_still",
+    "coal_ore",
+    "iron_ore",
+    "gold_ore",
+    "diamond_ore",
+    "redstone_ore",
 ];
 
 pub struct TextureSet {
@@ -87,6 +92,11 @@ fn fallback_rgba(name: &str) -> Vec<u8> {
         "sand" => [214, 198, 144],
         "glass" => [210, 230, 236],
         "water_still" => [48, 92, 180],
+        "coal_ore" => [70, 70, 70],
+        "iron_ore" => [185, 145, 120],
+        "gold_ore" => [205, 170, 55],
+        "diamond_ore" => [90, 220, 220],
+        "redstone_ore" => [170, 35, 35],
         _ => [255, 0, 255],
     };
     let mut pixels = Vec::with_capacity(16 * 16 * 4);
