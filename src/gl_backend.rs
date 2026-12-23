@@ -202,14 +202,12 @@ pub struct PackedMegaBuffer {
 }
 
 impl PackedMegaBuffer {
-    pub fn new(gl: &Arc<Context>, vertices: &[u32], indices: &[u32]) -> Result<Self, String> {
-        let vertex_byte_len = vertices.len() * std::mem::size_of::<u32>();
+    pub fn new(gl: &Arc<Context>, vertices: &[[u32; 2]], indices: &[u32]) -> Result<Self, String> {
+        let vertex_byte_len = vertices.len() * std::mem::size_of::<[u32; 2]>();
         let index_byte_len = indices.len() * std::mem::size_of::<u32>();
         unsafe {
-            let vertex_bytes = std::slice::from_raw_parts(
-                vertices.as_ptr().cast::<u8>(),
-                vertex_byte_len,
-            );
+            let vertex_bytes =
+                std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), vertex_byte_len);
             let index_bytes =
                 std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), index_byte_len);
             let vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
@@ -221,9 +219,9 @@ impl PackedMegaBuffer {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_bytes, glow::STATIC_DRAW);
             gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_i32(0, 1, glow::UNSIGNED_INT, 8, 0);
+            gl.vertex_attrib_pointer_i32(0, 2, glow::UNSIGNED_INT, 8, 0);
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_i32(1, 1, glow::UNSIGNED_INT, 8, 4);
+            gl.vertex_attrib_pointer_i32(1, 2, glow::UNSIGNED_INT, 8, 0);
             gl.bind_vertex_array(None);
             let error = gl.get_error();
             if error != glow::NO_ERROR {

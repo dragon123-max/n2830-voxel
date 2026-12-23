@@ -159,31 +159,11 @@ impl ChunkPool {
 }
 
 pub struct ChunkMesh {
-    pub vertices: Vec<u32>,
+    pub vertices: Vec<[u32; 2]>,
     pub indices: Vec<u32>,
 }
 
 impl ChunkMesh {
-    fn add_quad(
-        vertices: &mut Vec<u32>,
-        indices: &mut Vec<u32>,
-        origin: (usize, usize, usize),
-        face: u32,
-        w: u32,
-        h: u32,
-        tex: u32,
-        ao: u32,
-    ) {
-        let base = (vertices.len() / 2) as u32;
-        let d0 = (origin.0 as u32) | ((origin.1 as u32) << 5) | ((origin.2 as u32) << 12);
-        let d1 = face | (w << 3) | (h << 8) | (tex << 16) | (ao << 24);
-        for _ in 0..4 {
-            vertices.push(d0);
-            vertices.push(d1);
-        }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-
     pub fn from_chunk(chunk: &Chunk) -> Self {
         Self::from_chunk_at(chunk, 0, 0)
     }
@@ -312,7 +292,7 @@ impl ChunkMesh {
 }
 
 fn add_packed_quad(
-    vertices: &mut Vec<u32>,
+    vertices: &mut Vec<[u32; 2]>,
     indices: &mut Vec<u32>,
     origin: (i32, i32, i32),
     face: u32,
@@ -321,15 +301,20 @@ fn add_packed_quad(
     tex: u32,
     ao: u32,
 ) {
-    let base = (vertices.len() / 2) as u32;
-    // Seven bits per horizontal axis; a fixed +32 offset keeps negative chunks unsigned.
-    let d0 = (((origin.0 + 32) as u32) & 127)
-        | ((origin.1 as u32 & 127) << 7)
-        | (((origin.2 + 32) as u32 & 127) << 14);
-    let d1 = face | (w << 3) | (h << 8) | (tex << 16) | (ao << 24);
+    let base = vertices.len() as u32;
+    let word0 = ((origin.0 + 32) as u32 & 0xff)
+        | (((origin.1 as u32) & 0xff) << 8)
+        | ((origin.2 + 32) as u32 & 0xff) << 16
+        | ((face & 0xff) << 24);
+    let ao = ao.min(55);
+    let face_light = [245u32, 235, 255, 255, 250, 235];
+    let light = (face_light[face as usize].saturating_sub(ao)).clamp(180, 255);
+    let word1 = (w & 0xff)
+        | ((h & 0xff) << 8)
+        | ((tex & 0xff) << 16)
+        | (light << 24);
     for _ in 0..4 {
-        vertices.push(d0);
-        vertices.push(d1);
+        vertices.push([word0, word1]);
     }
     if matches!(face, 0 | 2 | 5) {
         indices.extend_from_slice(&[base, base + 3, base + 2, base, base + 2, base + 1]);

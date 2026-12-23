@@ -307,7 +307,7 @@ impl Engine {
                         startup_log(&format!(
                             "5. MegaBuffer allocated: {} chunks, {} vertex bytes, {} index bytes",
                             draws.len(),
-                            vertices.len() * std::mem::size_of::<u32>(),
+                            vertices.len() * std::mem::size_of::<[u32; 2]>(),
                             indices.len() * std::mem::size_of::<u32>()
                         ));
                         self.packed = Some(packed);
@@ -713,7 +713,9 @@ impl ApplicationHandler for Engine {
     }
 }
 
-fn combine_world_meshes(meshes: &[(i32, i32, ChunkMesh)]) -> (Vec<u32>, Vec<u32>, Vec<MegaDraw>) {
+fn combine_world_meshes(
+    meshes: &[(i32, i32, ChunkMesh)],
+) -> (Vec<[u32; 2]>, Vec<u32>, Vec<MegaDraw>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut draws = Vec::new();
@@ -731,7 +733,7 @@ fn combine_world_meshes(meshes: &[(i32, i32, ChunkMesh)]) -> (Vec<u32>, Vec<u32>
         });
         vertices.extend_from_slice(&mesh.vertices);
         indices.extend_from_slice(&mesh.indices);
-        vertex_base += (mesh.vertices.len() / 2) as i32;
+        vertex_base += mesh.vertices.len() as i32;
         index_offset += count;
     }
     (vertices, indices, draws)
@@ -778,20 +780,25 @@ fn main() {
 }
 
 const VERTEX_SHADER: &str = r#"#version 400 core
-layout(location = 0) in uint a_data0;
-layout(location = 1) in uint a_data1;
+layout(location = 0) in uvec2 a_data0;
+layout(location = 1) in uvec2 a_data1;
 layout(std140) uniform Camera { mat4 u_mvp; };
 out vec3 v_normal;
 out vec2 v_uv;
 flat out uint v_face;
 flat out uint v_texture;
+flat out float v_light;
 void main() {
-    uint x_encoded = a_data0 & 127u;
-    uint y = (a_data0 >> 7u) & 127u;
-    uint z_encoded = (a_data0 >> 14u) & 127u;
-    uint face = a_data1 & 7u;
-    uint w = (a_data1 >> 3u) & 31u;
-    uint h = (a_data1 >> 8u) & 255u;
+    uint word0 = a_data0.x;
+    uint word1 = a_data1.y;
+    uint x_encoded = (word0 >> 0u) & 255u;
+    uint y = (word0 >> 8u) & 255u;
+    uint z_encoded = (word0 >> 16u) & 255u;
+    uint face = (word0 >> 24u) & 255u;
+    uint w = (word1 >> 0u) & 255u;
+    uint h = (word1 >> 8u) & 255u;
+    uint texture_layer = (a_data1.y >> 16u) & 255u;
+    uint light_u8 = (a_data1.y >> 24u) & 255u;
     uint corner = uint(gl_VertexID % 4);
     vec3 p = vec3(float(x_encoded) - 32.0, float(y), float(z_encoded) - 32.0);
     if (face == 0u || face == 1u) {
@@ -809,7 +816,8 @@ void main() {
     float v = (corner >= 2u) ? float(h) : 0.0;
     v_uv = vec2(u, v);
     v_face = face;
-    v_texture = (a_data1 >> 16u) & 255u;
+    v_texture = texture_layer;
+    v_light = float(light_u8) / 255.0;
     gl_Position = u_mvp * vec4(p, 1.0);
 }
 "#;
@@ -818,13 +826,12 @@ const FRAGMENT_SHADER: &str = r#"#version 400 core
 in vec3 v_normal;
 in vec2 v_uv;
 flat in uint v_texture;
+flat in float v_light;
 uniform sampler2DArray u_textures;
 out vec4 frag_color;
 void main() {
-    vec3 light = normalize(vec3(0.4, 0.8, 0.6));
-    float diffuse = 0.75 + 0.25 * max(dot(normalize(v_normal), light), 0.0);
     vec4 tex = texture(u_textures, vec3(v_uv, float(v_texture)));
-    frag_color = vec4(tex.rgb * diffuse, tex.a);
+    frag_color = vec4(tex.rgb * max(v_light, 0.65), tex.a);
 }
 "#;
 
