@@ -124,31 +124,50 @@ fn resize_rgba(bytes: &[u8], name: &str) -> Result<Vec<u8>, String> {
     Ok(resized.into_raw())
 }
 
-pub fn load() -> TextureSet {
-    for jar in candidates() {
-        if let Ok(mut archive) = zip::ZipArchive::new(File::open(jar).unwrap()) {
+pub fn load(mut log: impl FnMut(&str)) -> Result<TextureSet, String> {
+    let jars = candidates();
+    log(&format!("Minecraft .jar candidates: {}", jars.len()));
+    for jar in jars {
+        log(&format!("Trying Minecraft .jar: {}", jar.display()));
+        let file = match File::open(&jar) {
+            Ok(file) => file,
+            Err(error) => {
+                log(&format!("Cannot open .jar {}: {error}", jar.display()));
+                continue;
+            }
+        };
+        if let Ok(mut archive) = zip::ZipArchive::new(file) {
             let mut layers = Vec::new();
             let mut names = Vec::new();
             for name in TEXTURES {
                 let path = format!("assets/minecraft/textures/block/{name}.png");
                 let mut bytes = Vec::new();
                 if let Ok(mut entry) = archive.by_name(&path) {
-                    let _ = entry.read_to_end(&mut bytes);
+                    if let Err(error) = entry.read_to_end(&mut bytes) {
+                        log(&format!("Cannot read {path}: {error}"));
+                    }
                 }
                 let rgba = if !bytes.is_empty() {
-                    resize_rgba(&bytes, name).unwrap_or_else(|_| fallback_rgba(name))
+                    resize_rgba(&bytes, name).unwrap_or_else(|error| {
+                        log(&format!("Cannot resize {name}: {error}; using fallback"));
+                        fallback_rgba(name)
+                    })
                 } else {
                     fallback_rgba(name)
                 };
                 layers.push(rgba);
                 names.push(name.to_string());
             }
-            return TextureSet { layers, names };
+            log(&format!("Loaded textures from {}", jar.display()));
+            return Ok(TextureSet { layers, names });
+        } else {
+            log(&format!("Not a readable zip/jar: {}", jar.display()));
         }
     }
+    log("No readable Minecraft .jar found; using built-in fallback textures");
     let layers = TEXTURES.iter().map(|name| fallback_rgba(name)).collect();
-    TextureSet {
+    Ok(TextureSet {
         layers,
         names: TEXTURES.iter().map(|n| n.to_string()).collect(),
-    }
+    })
 }

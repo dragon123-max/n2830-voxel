@@ -27,6 +27,87 @@ use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
+
+static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+fn log_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("voxel-log.txt")))
+        .unwrap_or_else(|| std::path::PathBuf::from("voxel-log.txt"))
+}
+
+fn init_logging() -> Result<(), String> {
+    let path = log_path();
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    LOG_FILE.set(Mutex::new(file)).map_err(|_| "log already initialized".to_string())?;
+    startup_log(&format!("Startup log: {}", path.display()));
+    Ok(())
+}
+
+fn startup_log(message: &str) {
+    eprintln!("{message}");
+    if let Some(log) = LOG_FILE.get() {
+        if let Ok(mut log) = log.lock() {
+            let _ = writeln!(log, "{message}");
+            let _ = log.flush();
+        }
+    }
+}
+
+fn report_fatal(message: &str) {
+    startup_log(&format!("FATAL: {message}"));
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::iter::once;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut c_void,
+                text: *const u16,
+                caption: *const u16,
+                kind: u32,
+            ) -> i32;
+        }
+
+        fn wide(value: &str) -> Vec<u16> {
+            OsStr::new(value).encode_wide().chain(once(0)).collect()
+        }
+        let title = wide("N2830 Voxel - startup error");
+        let text = wide(message);
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                0x00000010,
+            );
+        }
+    }
+}
+
+fn gl_error(gl: &Arc<glow::Context>, step: &str) -> Result<(), String> {
+    unsafe {
+        let error = gl.get_error();
+        if error == glow::NO_ERROR {
+            startup_log(&format!("GL OK: {step}"));
+            Ok(())
+        } else {
+            Err(format!("{step}: OpenGL error 0x{error:x}"))
+        }
+    }
+}
 
 struct Engine {
     window: Option<Window>,
@@ -145,7 +226,17 @@ impl Engine {
         let projection = Mat4::perspective_rh_gl(60.0_f32.to_radians(), aspect, 0.1, 100.0);
         if self.packed.is_none() {
             if let Some(mesh) = self.mesh_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                self.packed = PackedMegaBuffer::new(gl, &mesh.vertices, &mesh.indices).ok();
+                match PackedMegaBuffer::new(gl, &mesh.vertices, &mesh.indices) {
+                    Ok(packed) => {
+                        startup_log(&format!(
+                            "5. MegaBuffer allocated: {} vertex bytes, {} index bytes",
+                            mesh.vertices.len() * std::mem::size_of::<u32>(),
+                            mesh.indices.len() * std::mem::size_of::<u32>()
+                        ));
+                        self.packed = Some(packed);
+                    }
+                    Err(error) => report_fatal(&format!("MegaBuffer allocation failed: {error}")),
+                }
             }
         }
         if let Some(shader) = &self.shader {
@@ -208,6 +299,7 @@ impl ApplicationHandler for Engine {
         if self.window.is_some() {
             return;
         }
+        startup_log("1. Creating winit window");
         let template = ConfigTemplateBuilder::new()
             .with_alpha_size(8)
             .with_depth_size(24);
@@ -215,45 +307,94 @@ impl ApplicationHandler for Engine {
             .with_title("N2830 Voxel")
             .with_inner_size(LogicalSize::new(960, 540));
         let display_builder = DisplayBuilder::new().with_window_attributes(Some(attributes));
-        let (window, gl_config) = display_builder
-            .build(event_loop, template, |mut configs| {
-                configs.next().expect("no OpenGL config")
-            })
-            .expect("failed to create window/OpenGL display");
-        let window = window.expect("window not created");
+        let (window, gl_config) = match display_builder.build(event_loop, template, |mut configs| {
+            configs.next().expect("no usable OpenGL pixel configuration")
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                report_fatal(&format!("failed to create winit/OpenGL display: {error:?}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let window = match window {
+            Some(window) => window,
+            None => {
+                report_fatal("winit did not create a window");
+                event_loop.exit();
+                return;
+            }
+        };
 
         let raw_window = window.window_handle().ok().map(|h| h.as_raw());
-        let context_attributes = ContextAttributesBuilder::new()
-            .with_profile(GlProfile::Core)
-            .with_context_api(ContextApi::OpenGl(Some(Version::new(4, 0))))
-            .build(raw_window);
-        let not_current = unsafe {
-            gl_config
-                .display()
-                .create_context(&gl_config, &context_attributes)
+        startup_log("2. Initializing glutin OpenGL 4.0 Core (fallback 3.3 Core)");
+        let mut context_result = None;
+        for version in [Version::new(4, 0), Version::new(3, 3)] {
+            let context_attributes = ContextAttributesBuilder::new()
+                .with_profile(GlProfile::Core)
+                .with_context_api(ContextApi::OpenGl(Some(version)))
+                .build(raw_window);
+            match unsafe { gl_config.display().create_context(&gl_config, &context_attributes) } {
+                Ok(context) => {
+                    context_result = Some((context, version));
+                    break;
+                }
+                Err(error) => startup_log(&format!("OpenGL {version:?} context unavailable: {error}")),
+            }
         }
-        .expect("failed to create OpenGL 4.0 Core context");
-        let surface_attributes = window
+        let (not_current, context_version) = match context_result {
+            Some(result) => result,
+            None => {
+                report_fatal("failed to create OpenGL 4.0 or 3.3 Core context");
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface_attributes = match window
             .build_surface_attributes(SurfaceAttributesBuilder::<WindowSurface>::new())
-            .expect("failed to build surface attributes");
-        let surface = unsafe {
+        {
+            Ok(attributes) => attributes,
+            Err(error) => {
+                report_fatal(&format!("failed to build surface attributes: {error}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface = match unsafe {
             gl_config
                 .display()
                 .create_window_surface(&gl_config, &surface_attributes)
-        }
-        .expect("failed to create window surface");
-        let context = not_current
-            .make_current(&surface)
-            .expect("failed to make context current");
+        } {
+            Ok(surface) => surface,
+            Err(error) => {
+                report_fatal(&format!("failed to create window surface: {error}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let context = match not_current.make_current(&surface) {
+            Ok(context) => context,
+            Err(error) => {
+                report_fatal(&format!("failed to make OpenGL context current: {error}"));
+                event_loop.exit();
+                return;
+            }
+        };
         let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
 
         let display = gl_config.display();
         let gl = Arc::new(unsafe {
             glow::Context::from_loader_function(|symbol| {
-                let symbol = CString::new(symbol).unwrap();
+                let symbol = CString::new(symbol).unwrap_or_default();
                 display.get_proc_address(&symbol)
             })
         });
+        startup_log(&format!(
+            "OpenGL context active: requested {:?}; version {}; renderer {}",
+            context_version,
+            unsafe { gl.get_parameter_string(glow::VERSION) },
+            unsafe { gl.get_parameter_string(glow::RENDERER) }
+        ));
         unsafe {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
@@ -261,8 +402,30 @@ impl ApplicationHandler for Engine {
             gl.cull_face(glow::BACK);
         }
 
-        let shader = ShaderProgram::from_sources(&gl, VERTEX_SHADER, FRAGMENT_SHADER)
-            .unwrap_or_else(|error| panic!("{error}"));
+        startup_log("3. Compiling shaders");
+        let (vertex_source, fragment_source) = if unsafe { gl.get_parameter_string(glow::VERSION) }
+            .starts_with("3.")
+        {
+            (
+                VERTEX_SHADER.replace("#version 400 core", "#version 330 core"),
+                FRAGMENT_SHADER.replace("#version 400 core", "#version 330 core"),
+            )
+        } else {
+            (VERTEX_SHADER.to_string(), FRAGMENT_SHADER.to_string())
+        };
+        let shader = match ShaderProgram::from_sources(&gl, &vertex_source, &fragment_source) {
+            Ok(shader) => shader,
+            Err(error) => {
+                report_fatal(&format!("shader initialization failed: {error}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        if let Err(error) = gl_error(&gl, "shader compilation/link") {
+            report_fatal(&error);
+            event_loop.exit();
+            return;
+        }
         shader.uniform_block_binding("Camera", 0);
         shader.uniform_texture("u_textures", 0);
         let camera_ubo = UniformBuffer::new(&gl, 0, 64).ok();
@@ -275,7 +438,15 @@ impl ApplicationHandler for Engine {
             .cast::<gl_backend::GlMultiDrawElementsBaseVertex>();
         let raw_multi_draw = (!multi_draw.is_null()).then(|| unsafe { *multi_draw });
 
-        let texture_set = mc_assets::load();
+        startup_log("4. Loading texture .jar assets");
+        let texture_set = match mc_assets::load(|message| startup_log(message)) {
+            Ok(set) => set,
+            Err(error) => {
+                report_fatal(&format!("texture loading failed: {error}"));
+                event_loop.exit();
+                return;
+            }
+        };
         let texture = Texture2DArray::new(&gl, 16, 16, texture_set.layers.len() as i32).ok();
         if let Some(texture) = &texture {
             let layers: Vec<&[u8]> = texture_set
@@ -287,6 +458,12 @@ impl ApplicationHandler for Engine {
                 .upload_rgba8(16, 16, layers.len() as i32, &layers)
                 .ok();
         }
+        if let Err(error) = gl_error(&gl, "texture upload") {
+            report_fatal(&error);
+            event_loop.exit();
+            return;
+        }
+        startup_log("5. MegaBuffer is allocated when the first mesh arrives (initial cap: 32 MiB)");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let chunk = Chunk::generate(0, 0);
@@ -304,6 +481,7 @@ impl ApplicationHandler for Engine {
         self.raw_multi_draw = raw_multi_draw;
         self.camera_ubo = camera_ubo;
         self.window.as_ref().unwrap().request_redraw();
+        startup_log("6. First-frame render loop requested");
     }
 
     fn window_event(
@@ -381,10 +559,27 @@ impl ApplicationHandler for Engine {
 }
 
 fn main() {
-    let event_loop = EventLoop::new().expect("failed to create event loop");
+    if let Err(error) = init_logging() {
+        report_fatal(&error);
+        return;
+    }
+    std::panic::set_hook(Box::new(|panic| {
+        let message = panic.to_string();
+        startup_log(&format!("PANIC: {message}"));
+        report_fatal(&message);
+    }));
+    let event_loop = match EventLoop::new() {
+        Ok(event_loop) => event_loop,
+        Err(error) => {
+            report_fatal(&format!("failed to create event loop: {error}"));
+            return;
+        }
+    };
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut engine = Engine::new();
-    event_loop.run_app(&mut engine).expect("event loop failed");
+    if let Err(error) = event_loop.run_app(&mut engine) {
+        report_fatal(&format!("event loop failed: {error}"));
+    }
 }
 
 const VERTEX_SHADER: &str = r#"#version 400 core
