@@ -158,7 +158,6 @@ impl Engine {
                 }
                 ubo.update(&bytes);
             }
-            shader.uniform_int("u_textures", 0);
             if let Some(texture) = &self.texture {
                 texture.bind(0);
             }
@@ -265,6 +264,7 @@ impl ApplicationHandler for Engine {
         let shader = ShaderProgram::from_sources(&gl, VERTEX_SHADER, FRAGMENT_SHADER)
             .unwrap_or_else(|error| panic!("{error}"));
         shader.uniform_block_binding("Camera", 0);
+        shader.uniform_texture("u_textures", 0);
         let camera_ubo = UniformBuffer::new(&gl, 0, 64).ok();
         let multi_draw = display
             .get_proc_address(
@@ -390,7 +390,7 @@ fn main() {
 const VERTEX_SHADER: &str = r#"#version 400 core
 layout(location = 0) in uint a_data0;
 layout(location = 1) in uint a_data1;
-layout(std140, binding = 0) uniform Camera { mat4 u_mvp; };
+layout(std140) uniform Camera { mat4 u_mvp; };
 out vec3 v_normal;
 out vec2 v_uv;
 flat out uint v_face;

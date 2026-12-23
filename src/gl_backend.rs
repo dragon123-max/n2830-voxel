@@ -64,6 +64,14 @@ impl ShaderProgram {
         }
     }
 
+    pub fn uniform_texture(&self, name: &str, texture_unit: i32) {
+        unsafe {
+            if let Some(location) = self.gl.get_uniform_location(self.program, name) {
+                self.gl.uniform_1_i32(Some(&location), texture_unit);
+            }
+        }
+    }
+
     pub fn uniform_block_binding(&self, name: &str, binding: u32) {
         unsafe {
             if let Some(index) = self.gl.get_uniform_block_index(self.program, name) {
