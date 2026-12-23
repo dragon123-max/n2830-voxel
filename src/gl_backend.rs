@@ -1,10 +1,14 @@
 #![allow(dead_code)]
 
-use glow::{Context, HasContext, NativeBuffer, NativeProgram, NativeShader, NativeTexture, NativeVertexArray};
+use glow::{
+    Context, HasContext, NativeBuffer, NativeProgram, NativeShader, NativeTexture,
+    NativeVertexArray,
+};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-pub type GlMultiDrawElementsBaseVertex = unsafe extern "system" fn(u32, *const i32, u32, *const *const c_void, i32, *const i32);
+pub type GlMultiDrawElementsBaseVertex =
+    unsafe extern "system" fn(u32, *const i32, u32, *const *const c_void, i32, *const i32);
 
 pub struct ShaderProgram {
     gl: Arc<Context>,
@@ -12,7 +16,11 @@ pub struct ShaderProgram {
 }
 
 impl ShaderProgram {
-    pub fn from_sources(gl: &Arc<Context>, vertex_source: &str, fragment_source: &str) -> Result<Self, String> {
+    pub fn from_sources(
+        gl: &Arc<Context>,
+        vertex_source: &str,
+        fragment_source: &str,
+    ) -> Result<Self, String> {
         unsafe {
             let vertex = compile_shader(gl, glow::VERTEX_SHADER, vertex_source)?;
             let fragment = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_source)?;
@@ -29,28 +37,61 @@ impl ShaderProgram {
             }
             gl.delete_shader(vertex);
             gl.delete_shader(fragment);
-            Ok(Self { gl: gl.clone(), program })
+            Ok(Self {
+                gl: gl.clone(),
+                program,
+            })
         }
     }
 
-    pub fn use_program(&self) { unsafe { self.gl.use_program(Some(self.program)); } }
+    pub fn use_program(&self) {
+        unsafe {
+            self.gl.use_program(Some(self.program));
+        }
+    }
     pub fn uniform_matrix4(&self, name: &str, value: &[f32; 16]) {
         unsafe {
             let location = self.gl.get_uniform_location(self.program, name);
-            self.gl.uniform_matrix_4_f32_slice(location.as_ref(), false, value);
+            self.gl
+                .uniform_matrix_4_f32_slice(location.as_ref(), false, value);
+        }
+    }
+
+    pub fn uniform_int(&self, name: &str, value: i32) {
+        unsafe {
+            let location = self.gl.get_uniform_location(self.program, name);
+            self.gl.uniform_1_i32(location.as_ref(), value);
+        }
+    }
+
+    pub fn uniform_block_binding(&self, name: &str, binding: u32) {
+        unsafe {
+            if let Some(index) = self.gl.get_uniform_block_index(self.program, name) {
+                self.gl.uniform_block_binding(self.program, index, binding);
+            }
         }
     }
 }
 
 impl Drop for ShaderProgram {
-    fn drop(&mut self) { unsafe { self.gl.delete_program(self.program); } }
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.delete_program(self.program);
+        }
+    }
 }
 
-unsafe fn compile_shader(gl: &Arc<Context>, shader_type: u32, source: &str) -> Result<NativeShader, String> {
+unsafe fn compile_shader(
+    gl: &Arc<Context>,
+    shader_type: u32,
+    source: &str,
+) -> Result<NativeShader, String> {
     let shader = gl.create_shader(shader_type).map_err(|e| e.to_string())?;
     gl.shader_source(shader, source);
     gl.compile_shader(shader);
-    if gl.get_shader_compile_status(shader) { Ok(shader) } else {
+    if gl.get_shader_compile_status(shader) {
+        Ok(shader)
+    } else {
         let log = gl.get_shader_info_log(shader);
         gl.delete_shader(shader);
         Err(format!("Shader compile failed: {log}"))
@@ -102,14 +143,29 @@ impl MegaBuffer {
         }
     }
 
-    pub fn bind(&self) { unsafe { self.gl.bind_vertex_array(Some(self.vao)); } }
-
-    pub fn draw_elements(&self) {
-        unsafe { self.gl.draw_elements(glow::TRIANGLES, self.index_count, glow::UNSIGNED_INT, 0); }
+    pub fn bind(&self) {
+        unsafe {
+            self.gl.bind_vertex_array(Some(self.vao));
+        }
     }
 
-    pub fn multi_draw_elements_base_vertex(&self, counts: &[i32], offsets: &[*const c_void], base_vertices: &[i32]) {
-        if counts.is_empty() || counts.len() != offsets.len() || counts.len() != base_vertices.len() { return; }
+    pub fn draw_elements(&self) {
+        unsafe {
+            self.gl
+                .draw_elements(glow::TRIANGLES, self.index_count, glow::UNSIGNED_INT, 0);
+        }
+    }
+
+    pub fn multi_draw_elements_base_vertex(
+        &self,
+        counts: &[i32],
+        offsets: &[*const c_void],
+        base_vertices: &[i32],
+    ) {
+        if counts.is_empty() || counts.len() != offsets.len() || counts.len() != base_vertices.len()
+        {
+            return;
+        }
         unsafe {
             self.gl.bind_vertex_array(Some(self.vao));
             if let Some(multi_draw) = self.multi_draw_elements_base_vertex {
@@ -136,6 +192,74 @@ impl Drop for MegaBuffer {
     }
 }
 
+pub struct PackedMegaBuffer {
+    gl: Arc<Context>,
+    vao: NativeVertexArray,
+    vbo: NativeBuffer,
+    ebo: NativeBuffer,
+    index_count: i32,
+}
+
+impl PackedMegaBuffer {
+    pub fn new(gl: &Arc<Context>, vertices: &[u32], indices: &[u32]) -> Result<Self, String> {
+        unsafe {
+            let vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
+            let vbo = gl.create_buffer().map_err(|e| e.to_string())?;
+            let ebo = gl.create_buffer().map_err(|e| e.to_string())?;
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                vertices.align_to::<u8>().1,
+                glow::STATIC_DRAW,
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                indices.align_to::<u8>().1,
+                glow::STATIC_DRAW,
+            );
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_i32(0, 1, glow::UNSIGNED_INT, 8, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_i32(1, 1, glow::UNSIGNED_INT, 8, 4);
+            gl.bind_vertex_array(None);
+            Ok(Self {
+                gl: gl.clone(),
+                vao,
+                vbo,
+                ebo,
+                index_count: indices.len() as i32,
+            })
+        }
+    }
+
+    pub fn bind(&self) {
+        unsafe {
+            self.gl.bind_vertex_array(Some(self.vao));
+        }
+    }
+    pub fn draw(&self) {
+        unsafe {
+            self.gl
+                .draw_elements(glow::TRIANGLES, self.index_count, glow::UNSIGNED_INT, 0);
+        }
+    }
+    pub fn index_count(&self) -> i32 {
+        self.index_count
+    }
+}
+
+impl Drop for PackedMegaBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.delete_vertex_array(self.vao);
+            self.gl.delete_buffer(self.vbo);
+            self.gl.delete_buffer(self.ebo);
+        }
+    }
+}
+
 pub struct UniformBuffer {
     gl: Arc<Context>,
     buffer: NativeBuffer,
@@ -150,21 +274,31 @@ impl UniformBuffer {
             gl.buffer_data_size(glow::UNIFORM_BUFFER, size as i32, glow::DYNAMIC_DRAW);
             gl.bind_buffer_base(glow::UNIFORM_BUFFER, binding, Some(buffer));
             gl.bind_buffer(glow::UNIFORM_BUFFER, None);
-            Ok(Self { gl: gl.clone(), buffer, binding })
+            Ok(Self {
+                gl: gl.clone(),
+                buffer,
+                binding,
+            })
         }
     }
 
     pub fn update(&self, data: &[u8]) {
         unsafe {
             self.gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.buffer));
-            self.gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, data);
-            self.gl.bind_buffer_base(glow::UNIFORM_BUFFER, self.binding, Some(self.buffer));
+            self.gl
+                .buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, data);
+            self.gl
+                .bind_buffer_base(glow::UNIFORM_BUFFER, self.binding, Some(self.buffer));
         }
     }
 }
 
 impl Drop for UniformBuffer {
-    fn drop(&mut self) { unsafe { self.gl.delete_buffer(self.buffer); } }
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.delete_buffer(self.buffer);
+        }
+    }
 }
 
 pub struct Texture2DArray {
@@ -177,24 +311,80 @@ impl Texture2DArray {
         unsafe {
             let texture = gl.create_texture().map_err(|e| e.to_string())?;
             gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(texture));
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D_ARRAY,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D_ARRAY,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D_ARRAY,
+                glow::TEXTURE_WRAP_S,
+                glow::REPEAT as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D_ARRAY,
+                glow::TEXTURE_WRAP_T,
+                glow::REPEAT as i32,
+            );
             gl.tex_storage_3d(glow::TEXTURE_2D_ARRAY, 1, glow::RGBA8, width, height, depth);
             gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
-            Ok(Self { gl: gl.clone(), texture })
+            Ok(Self {
+                gl: gl.clone(),
+                texture,
+            })
         }
     }
 
     pub fn bind(&self, unit: u32) {
         unsafe {
             self.gl.active_texture(glow::TEXTURE0 + unit);
-            self.gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.texture));
+            self.gl
+                .bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.texture));
         }
+    }
+
+    pub fn upload_rgba8(
+        &self,
+        width: i32,
+        height: i32,
+        depth: i32,
+        layers: &[&[u8]],
+    ) -> Result<(), String> {
+        unsafe {
+            self.gl
+                .bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.texture));
+            self.gl
+                .tex_storage_3d(glow::TEXTURE_2D_ARRAY, 1, glow::RGBA8, width, height, depth);
+            for (index, pixels) in layers.iter().enumerate() {
+                self.gl.tex_sub_image_3d(
+                    glow::TEXTURE_2D_ARRAY,
+                    0,
+                    0,
+                    0,
+                    index as i32,
+                    width,
+                    height,
+                    1,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(pixels),
+                );
+            }
+            self.gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
+        }
+        Ok(())
     }
 }
 
 impl Drop for Texture2DArray {
-    fn drop(&mut self) { unsafe { self.gl.delete_texture(self.texture); } }
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.delete_texture(self.texture);
+        }
+    }
 }
