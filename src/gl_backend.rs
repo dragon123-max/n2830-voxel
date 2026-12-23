@@ -4,11 +4,7 @@ use glow::{
     Context, HasContext, NativeBuffer, NativeProgram, NativeShader, NativeTexture,
     NativeVertexArray,
 };
-use std::ffi::c_void;
 use std::sync::Arc;
-
-pub type GlMultiDrawElementsBaseVertex =
-    unsafe extern "system" fn(u32, *const i32, u32, *const *const c_void, i32, *const i32);
 
 pub struct ShaderProgram {
     gl: Arc<Context>,
@@ -112,7 +108,6 @@ pub struct MegaBuffer {
     vbo: NativeBuffer,
     ebo: NativeBuffer,
     index_count: i32,
-    multi_draw_elements_base_vertex: Option<GlMultiDrawElementsBaseVertex>,
 }
 
 impl MegaBuffer {
@@ -121,7 +116,6 @@ impl MegaBuffer {
         vertices: &[f32],
         indices: &[u32],
         stride: i32,
-        multi_draw_elements_base_vertex: Option<GlMultiDrawElementsBaseVertex>,
     ) -> Result<Self, String> {
         unsafe {
             let vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
@@ -146,7 +140,6 @@ impl MegaBuffer {
                 vbo,
                 ebo,
                 index_count: indices.len() as i32,
-                multi_draw_elements_base_vertex,
             })
         }
     }
@@ -164,30 +157,30 @@ impl MegaBuffer {
         }
     }
 
-    pub fn multi_draw_elements_base_vertex(
-        &self,
-        counts: &[i32],
-        offsets: &[*const c_void],
-        base_vertices: &[i32],
-    ) {
-        if counts.is_empty() || counts.len() != offsets.len() || counts.len() != base_vertices.len()
-        {
-            return;
-        }
+    pub fn draw(&self, chunks: &[MegaDraw]) {
         unsafe {
             self.gl.bind_vertex_array(Some(self.vao));
-            if let Some(multi_draw) = self.multi_draw_elements_base_vertex {
-                multi_draw(
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            self.gl
+                .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
+            for chunk in chunks {
+                self.gl.draw_elements_base_vertex(
                     glow::TRIANGLES,
-                    counts.as_ptr(),
+                    chunk.count,
                     glow::UNSIGNED_INT,
-                    offsets.as_ptr(),
-                    counts.len() as i32,
-                    base_vertices.as_ptr(),
+                    chunk.byte_offset,
+                    chunk.base_vertex,
                 );
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct MegaDraw {
+    pub count: i32,
+    pub byte_offset: i32,
+    pub base_vertex: i32,
 }
 
 impl Drop for MegaBuffer {
@@ -266,10 +259,21 @@ impl PackedMegaBuffer {
             self.gl.bind_vertex_array(Some(self.vao));
         }
     }
-    pub fn draw(&self) {
+    pub fn draw(&self, chunks: &[MegaDraw]) {
         unsafe {
+            self.gl.bind_vertex_array(Some(self.vao));
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             self.gl
-                .draw_elements(glow::TRIANGLES, self.index_count, glow::UNSIGNED_INT, 0);
+                .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
+            for chunk in chunks {
+                self.gl.draw_elements_base_vertex(
+                    glow::TRIANGLES,
+                    chunk.count,
+                    glow::UNSIGNED_INT,
+                    chunk.byte_offset,
+                    chunk.base_vertex,
+                );
+            }
         }
     }
     pub fn index_count(&self) -> i32 {

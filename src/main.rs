@@ -3,7 +3,7 @@ mod gl_backend;
 mod mc_assets;
 
 use crate::chunk::{Chunk, ChunkMesh};
-use gl_backend::{PackedMegaBuffer, ShaderProgram, Texture2DArray, UniformBuffer};
+use gl_backend::{MegaDraw, PackedMegaBuffer, ShaderProgram, Texture2DArray, UniformBuffer};
 use glam::{Mat4, Vec3};
 use glow::HasContext;
 use glutin::config::ConfigTemplateBuilder;
@@ -15,7 +15,6 @@ use glutin::prelude::*;
 use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::HasWindowHandle;
-use std::ffi::c_void;
 use std::ffi::CString;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -68,6 +67,7 @@ fn report_fatal(message: &str) {
     #[cfg(target_os = "windows")]
     {
         use std::ffi::OsStr;
+        use std::ffi::c_void;
         use std::iter::once;
         use std::os::windows::ffi::OsStrExt;
 
@@ -118,7 +118,6 @@ struct Engine {
     packed: Option<PackedMegaBuffer>,
     texture: Option<Texture2DArray>,
     mesh_rx: Option<mpsc::Receiver<ChunkMesh>>,
-    raw_multi_draw: Option<gl_backend::GlMultiDrawElementsBaseVertex>,
     camera_ubo: Option<UniformBuffer>,
     camera_pos: Vec3,
     yaw: f32,
@@ -130,6 +129,7 @@ struct Engine {
     last_frame: Instant,
     fps_start: Instant,
     fps_frames: u32,
+    first_frame_rendered: bool,
 }
 
 impl Engine {
@@ -143,7 +143,6 @@ impl Engine {
             packed: None,
             texture: None,
             mesh_rx: None,
-            raw_multi_draw: None,
             camera_ubo: None,
             camera_pos: Vec3::new(0.0, 20.0, 40.0),
             yaw: 0.0,
@@ -155,6 +154,7 @@ impl Engine {
             last_frame: Instant::now(),
             fps_start: Instant::now(),
             fps_frames: 0,
+            first_frame_rendered: false,
         }
     }
 
@@ -252,29 +252,27 @@ impl Engine {
             if let Some(texture) = &self.texture {
                 texture.bind(0);
             }
-            if let Some(packed) = &self.packed {
-                packed.bind();
-                if let Some(multi_draw) = self.raw_multi_draw {
-                    let count = packed.index_count();
-                    let counts = [count];
-                    let offsets = [std::ptr::null::<c_void>()];
-                    let base_vertices = [0i32];
-                    unsafe {
-                        multi_draw(
-                            glow::TRIANGLES,
-                            counts.as_ptr(),
-                            glow::UNSIGNED_INT,
-                            offsets.as_ptr(),
-                            1,
-                            base_vertices.as_ptr(),
-                        );
-                    }
-                } else {
-                    packed.draw();
-                }
+            let drew_frame = if let Some(packed) = &self.packed {
+                let chunks = [MegaDraw {
+                    count: packed.index_count(),
+                    byte_offset: 0,
+                    base_vertex: 0,
+                }];
+                packed.draw(&chunks);
+                true
+            } else {
+                false
+            };
+            if drew_frame
+                && surface.swap_buffers(context).is_ok()
+                && !self.first_frame_rendered
+            {
+                startup_log("7. First frame rendered and swapped successfully!");
+                self.first_frame_rendered = true;
+            } else if !drew_frame {
+                let _ = surface.swap_buffers(context);
             }
         }
-        let _ = surface.swap_buffers(context);
 
         self.fps_frames += 1;
         let elapsed = self.fps_start.elapsed();
@@ -429,15 +427,6 @@ impl ApplicationHandler for Engine {
         shader.uniform_block_binding("Camera", 0);
         shader.uniform_texture("u_textures", 0);
         let camera_ubo = UniformBuffer::new(&gl, 0, 64).ok();
-        let multi_draw = display
-            .get_proc_address(
-                CString::new("glMultiDrawElementsBaseVertex")
-                    .unwrap()
-                    .as_c_str(),
-            )
-            .cast::<gl_backend::GlMultiDrawElementsBaseVertex>();
-        let raw_multi_draw = (!multi_draw.is_null()).then(|| unsafe { *multi_draw });
-
         startup_log("4. Loading texture .jar assets");
         let texture_set = match mc_assets::load(|message| startup_log(message)) {
             Ok(set) => set,
@@ -484,7 +473,6 @@ impl ApplicationHandler for Engine {
         self.shader = Some(shader);
         self.texture = texture;
         self.mesh_rx = Some(rx);
-        self.raw_multi_draw = raw_multi_draw;
         self.camera_ubo = camera_ubo;
         self.window.as_ref().unwrap().request_redraw();
         startup_log("6. First-frame render loop requested");
